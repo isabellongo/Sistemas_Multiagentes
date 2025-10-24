@@ -2,180 +2,275 @@ from maspy import *
 from typing import Any
 import random as rnd
 from time import sleep
-from threading import Lock
+import threading
+from threading import Lock, RLock
 
 global_lock = Lock()
 end_flag = 0
-success = 0
+NUM_VEHICLES = 3
+NUM_SPOTS = 2
+SPOT_PREFIX = "Vaga_" 
+AUCTION_DURATION = 3.0 
+PARKING_DURATION = 5.0 
 
-class Parking(Environment):
-    def __init__(self, env_name,nr_spots=10):
+
+class Estacionamento(Environment): 
+    def __init__(self, env_name):
         super().__init__(env_name)
-        self.create(Percept("sold_spots",0,"Spots",False))
-        self.print(f"Starting parking with {nr_spots} spots")
-        for n in range(1,nr_spots+1):
-            self.create(Percept("spot",(n,"free"),"Spots",False))
-    
-    def park_spot(self, agt, spot_id):
-        spot = self.get(Percept("spot",(spot_id,"free")))
-        self.print(f"Driver {agt} parking on spot({spot_id})")
-        if spot:
-            self.change(spot,(spot_id,[agt]))
-            return True
-        else:
-            self.print(f"Requested spot({spot_id}) unavailable")
-            return None
-    
-    def leave_spot(self, agt):
-        spot = self.get(Percept("spot",(Any,[agt])))
-        if spot:
-            self.print(f"Driver {agt} leaving spot({spot.args[0]})")
-            self.change(spot,(spot.args[0],"free"))
-        else:
-            self.print(f"Driver {agt} not found in any spot")
+        self.print(f"Iniciando estacionamento com {NUM_SPOTS} vagas") 
+        self.percept_lock = RLock()
+        self.spot_ids = []
+        for i in range(1, NUM_SPOTS + 1):
+            spot_name = f"{SPOT_PREFIX}{i}"
+            self.spot_ids.append(spot_name)
+            self.create(Percept("vaga", (spot_name, "free")))
 
-class Manager(Agent):
-    def __init__(self, agt_name=None):
-        super().__init__(agt_name,read_all_mail=True)
-        self.add(Belief("spotPrice",15,adds_event=False))
-        self.add(Belief("minPrice",10,adds_event=False))
-        self.add(Goal("broadcast_price"))
-        self.print("Manager initialized")
-        self.end_counter = 0
-    
-    @pl(gain,Goal("broadcast_price"), Belief("spotPrice",Any))
-    def send_price(self,src,spot_price):
-        self.print(f"Broadcasting spot price[{spot_price}] to all Agents in Parking Channel.")
-        self.send(broadcast,achieve,Goal("checkPrice",spot_price),"Parking")
-    
-    @pl(gain,Goal("offer_answer",(Any,Any)), Belief("minPrice",Any))
-    def offer_response(self,src,offer_answer,min_price):
-        answer, price = offer_answer
-        self.print(f"{self.cycle_counter} Received answer[{answer}] from {src}")
-        match answer:
-            case "reject":
-                self.print(f"{self.cycle_counter} Given price[{price}] rejected by {src}")
-                pass
-            case "accept":
-                self.print(f"{self.cycle_counter} Price accepted[{price}] by {src}. Choosing spot.")
-                self.add(Goal("SendSpot",src),True)
-            case "offer":
-                if price < min_price:
-                    counter_offer = (min_price+price)/1.8
-                    counter_offer = round(counter_offer,2)
-                    self.print(f"{self.cycle_counter} Price offered[{price}] from {src} too low. Counter-offer[{counter_offer}]")
-                    self.send(src,achieve,Goal("checkPrice",counter_offer),"Parking")
+    def estacionar_vaga(self, calling_agent_id, occupying_agent_id, spot_id):
+        with self.percept_lock:
+            spot_percept = self.get(Percept("vaga", (spot_id, "free")))
+            if spot_percept:
+                self.change(spot_percept, (spot_id, occupying_agent_id))
+                self.print(f"Ambiente: Vaga {spot_id} OCUPADA por {occupying_agent_id} (requisitado por {calling_agent_id}).")
+                return True
+            else:
+                self.print(f"Ambiente: Vaga {spot_id} NÃO estava 'free' quando {calling_agent_id} tentou ocupá-la para {occupying_agent_id}.")
+                return False
+
+    def sair_vaga(self, calling_agent_id, spot_id):
+        with self.percept_lock:
+            spot_percept = self.get(Percept("vaga", (spot_id, Any)))
+            if spot_percept and spot_percept.args[1] != "free":
+                current_occupant = spot_percept.args[1]
+                if current_occupant == calling_agent_id:
+                     self.print(f"Vaga {spot_id} ficou livre (liberada por {calling_agent_id}).")
+                     self.change(spot_percept, (spot_id, "free"))
                 else:
-                    self.print(f"{self.cycle_counter} Offered price from {src} accepted[{price}]. Choosing spot.")
-                    self.add(Goal("SendSpot",src),True)
-    
-    @pl(gain,Goal("SendSpot",Any), Belief("spot",(Any,"free"),"Parking"))        
-    def send_spot(self, src, agent, spot):
-        spot_id = spot[0]
-        self.print(f"{self.cycle_counter} Sending spot({spot_id}) to {agent}")
-        self.send(agent,achieve,Goal("park",("Parking",spot_id)),"Parking")
-    
-    @pl(gain,Goal("SendSpot",Any))
-    def unavailable_spot(self, src, agent):
-        self.print(f"{self.cycle_counter} No spots available for {agent}")
-        self.send(agent,tell,Belief("no_spots_available"),"Parking")
-    
-    
-class Driver(Agent):
-    def __init__(self, agt_name, budget, counter, wait):
+                     self.print(f"ERRO: Agente {calling_agent_id} tentou liberar vaga {spot_id} ocupada por {current_occupant}.")
+            elif spot_percept and spot_percept.args[1] == "free":
+                 self.print(f"AVISO: Agente {calling_agent_id} tentou liberar vaga {spot_id}, mas ela JÁ estava livre.")
+            else:
+                self.print(f"ERRO: Agente {calling_agent_id} tentou liberar vaga {spot_id}, mas o percept não foi encontrado.")
+                if not self.get(Percept("vaga", (spot_id, Any))):
+                     self.print(f"Forçando criação da vaga {spot_id} como 'free'.")
+                     self.create(Percept("vaga", (spot_id, "free")))
+
+
+
+class GerenteDeVaga(Agent): 
+    def __init__(self, agt_name):
         super().__init__(agt_name)
-        self.counter = counter
-        self.wait_time = wait
-        self.last_price = 0
-        self.add(Belief("budget",budget,adds_event=False))
-    
-    @pl(gain,Goal("checkPrice",Any),Belief("budget",(Any,Any)))
-    def check_price(self,src,given_price,budget):
-        self.wait(rnd.random()*2)
-        want_price, max_price  = budget
-        self.add(Belief("offer_made",given_price,adds_event=False))
-        if self.last_price == given_price:
-            self.print(f"Rejecting price[{given_price}]. Same as last offer")
-            answer = ("reject",given_price)
-        elif given_price > 2*max_price:
-            self.print(f"Rejecting price[{given_price}]. Too Higher than my max[{max_price}]")
-            answer = ("reject",given_price)
-        elif given_price <= want_price:
-            self.print(f"Accepting price [{given_price}]. Wanted[{want_price}]")
-            answer = ("accept",given_price)
+        self.spot_ids = [f"{SPOT_PREFIX}{i}" for i in range(1, NUM_SPOTS + 1)]
+        self.add(Belief("indice_vaga_atual", len(self.spot_ids) - 1))
+        self.add(Goal("iniciar_proximo_leilao"))
+
+        self.current_auction_spot = None
+        self.bids = []
+        self.auction_lock = RLock()
+
+    @pl(gain, Goal("iniciar_proximo_leilao"), Belief("indice_vaga_atual", Any))
+    def verificar_proxima_vaga(self, src, current_index):
+
+        next_index = (current_index + 1) % len(self.spot_ids)
+        next_spot_id = self.spot_ids[next_index]
+
+        old_belief = self.get(Belief("indice_vaga_atual", current_index))
+        if old_belief: self.rm(old_belief)
+        self.add(Belief("indice_vaga_atual", next_index))
+
+        spot_belief = self.get(Belief("vaga", (next_spot_id, Any), "Estacionamento"))
+
+        if spot_belief and spot_belief.args and spot_belief.args[1] == "free":
+            self.print(f"Gerente: Vaga {next_spot_id} está livre. Iniciando leilão.")
+            with self.auction_lock:
+                self.current_auction_spot = next_spot_id
+                self.bids = []
+            self.send(broadcast, achieve, Goal("leilao_para_vaga", next_spot_id), "EstacionamentoChannel")
+            timer_thread = threading.Thread(target=self.temporizador_leilao, args=(next_spot_id, AUCTION_DURATION))
+            timer_thread.start()
+
+        else: 
+            sleep(0.05)
+            self.add(Goal("iniciar_proximo_leilao"))
+
+    def temporizador_leilao(self, spot_id, duration):
+        sleep(duration)
+        with self.auction_lock:
+            if self.current_auction_spot == spot_id:
+
+                self.add(Goal("avaliar_lances", spot_id))
+
+
+    @pl(gain, Goal("enviar_lance", (Any, Any)))
+    def receber_lance(self, src_vehicle, bid_data):
+        spot_id, bid_value = bid_data
+        with self.auction_lock:
+            if self.current_auction_spot == spot_id:
+                self.bids.append((bid_value, src_vehicle))
+
+
+    @pl(gain, Goal("avaliar_lances", Any))
+    def avaliar_lances(self, src, spot_id_from_goal):
+
+        trigger_goal = self.get(Goal("avaliar_lances", spot_id_from_goal))
+        if trigger_goal: self.rm(trigger_goal)
+
+        winner_agent = None
+
+        with self.auction_lock:
+            current_bids = list(self.bids)
+            self.current_auction_spot = None
+            self.bids = []
+
+            if not current_bids:
+                self.print(f"Nenhum lance recebido para {spot_id_from_goal}.")
+                self.add(Goal("iniciar_proximo_leilao"))
+                return
+
+            current_bids.sort(key=lambda x: x[0], reverse=True)
+
+            winner_bid, winner_agent = current_bids[0]
+            losers = [bidder for bid, bidder in current_bids[1:]]
+
+            self.print(f"Vencedor para {spot_id_from_goal}: {winner_agent} com lance R${winner_bid}")
+
+            success = self.estacionar_vaga(winner_agent, spot_id_from_goal)
+
+            if success:
+                self.send(winner_agent, achieve, Goal("voce_ganhou", spot_id_from_goal), "EstacionamentoChannel")
+                for loser in losers:
+                    self.send(loser, tell, Belief("voce_perdeu", spot_id_from_goal), "EstacionamentoChannel")
+            else:
+                self.print(f"ERRO CRÍTICO: Falha ao ocupar {spot_id_from_goal} no ambiente após leilão!")
+                all_bidders = [bidder for bid, bidder in current_bids]
+                for bidder in all_bidders:
+                     self.send(bidder, tell, Belief("leilao_falhou", spot_id_from_goal), "EstacionamentoChannel")
+
+            self.add(Goal("iniciar_proximo_leilao"))
+
+
+
+class VeiculoAutonomo(Agent): 
+    def __init__(self, agt_name, max_budget):
+        super().__init__(agt_name)
+        self.read_all_mail=True
+
+
+        self.add(Belief("orcamento", max_budget))
+
+        self.add(Belief("status", "searching"))
+        self.print(f"Iniciado. Orcamento max: R${max_budget}") 
+        self.connected_to = None
+        self.parked_at_spot = None
+
+
+    @pl(gain, Goal("leilao_para_vaga", Any), Belief("status", "searching"))
+    def receber_anuncio_leilao(self, src_manager, spot_id, current_status_tuple):
+
+        budget_belief = self.get(Belief("orcamento", Any))
+        if not budget_belief:
+            self.print("ERRO: Nao tenho orcamento definido!") 
+            return
+        my_bid = budget_belief.args
+        self.print(f"Leilao aberto para vaga {spot_id}. Enviando meu lance de R${my_bid}.") # String ajustada
+
+        searching_belief = self.get(Belief("status","searching"))
+        if searching_belief: self.rm(searching_belief)
+
+        self.add(Belief("status", "bidding"))
+
+        self.send(src_manager, achieve, Goal("enviar_lance", (spot_id, my_bid)), "EstacionamentoChannel")
+
+
+
+    @pl(gain, Goal("voce_ganhou", Any))
+    def eu_ganhei(self, src_manager, spot_id):
+
+        current_status_belief = self.get(Belief("status", Any))
+        current_status = current_status_belief.args if current_status_belief else None
+
+        if current_status == "bidding":
+            self.rm(current_status_belief)
+        elif current_status == "searching":
+             self.print(f"AVISO: Recebi vitoria para {spot_id} (estava 'searching'). Aceitando (race condition).") # String ajustada
+             self.rm(current_status_belief)
         else:
-            counter_offer = (want_price+given_price)/(self.counter+1.5)
-            counter_offer = round(counter_offer,2)
-            self.print(f"Making counter-offer for price[{given_price}]. Offering[{counter_offer}]")
-            answer = ("offer",counter_offer)
-            
-        if answer[0] == "reject": 
-            self.end_reasoning()
-        else:
-            self.add(Belief("offer_answer",answer,adds_event=False))
-            self.send(src,achieve,Goal("offer_answer",answer),"Parking")
-            self.last_price = given_price
-    
-    @pl(gain,Belief("no_spots_available"))
-    def no_spots(self,src):
-        self.print("Leaving because no spots!")
-        self.end_reasoning()
-        
-    
-    @pl(gain,Goal("park",(Any,Any)))
-    def park_on_spot(self,src,spot):
-        park_name, spot_id = spot
-        self.connect_to(park_name)
-        self.print(f"Parking on spot({spot_id})")
-        confirm = self.park_spot(spot_id)
-        if confirm is None:
-            self.print(f"Spot is unavailable after given by {src}")
-            self.end_reasoning()
-            return None
-        sleep(self.wait_time)
-        self.print(f"Leaving spot({spot_id})")
-        self.leave_spot()
-        self.disconnect_from(park_name)
-        global success 
-        with self.lock:
-            success += 1
-        self.end_reasoning()
-        
-    def end_reasoning(self):
-        self.stop_cycle()
-        global end_flag
-        global global_lock
-        with global_lock:
-            if Admin().sys_running:
-                end_flag += 1
-                if end_flag % 10 == 0:
-                    print(f"{self.my_name} Ended reasoning ({end_flag})")
-                if Admin().running_class_agents("Drv") is False:
-                    Admin().stop_all_agents()
+             self.print(f"Recebi vitoria para {spot_id}, mas status atual e {current_status}. Ignorando.") # String ajustada
+             return
 
-def main(num_agents: int = 10):
-    global success 
-    success = 0
-    park = Parking('Parking',5)
-    park_ch = Channel("Parking")
-    manager = Manager()
+        self.print(f"Show! Ganhei o leilao pela vaga {spot_id}. Estacionando por {PARKING_DURATION}s.") # String ajustada
+        self.add(Belief("status", "parked"))
+        self.parked_at_spot = spot_id
 
-    drv_settings: dict = {"budget": [(10,12),(8,14),(10,20),(12,14),(12,16)],
-                    "counter": [0.4, 0.8, 1, 1.2, 1.4],
-                    "wait": [0, 0.5, 0.7, 1, 1.5]}
-    driver_list: list = []
-    for i in range(num_agents):
-        budget = drv_settings["budget"][i%5]
-        counter = drv_settings["counter"][(i*2)%5]
-        wait = drv_settings["wait"][(i*4)%5]
-        drv = Driver("Drv",budget,counter,wait)
-        driver_list.append(drv)
-        
-    manager.read_all_mail = False
-    Admin().connect_to(manager, [park,park_ch])
-    Admin().connect_to(driver_list, park_ch)
-    Admin().start_system()
+        self.connect_to("Estacionamento")
+        self.connected_to = "Estacionamento"
 
-        
+        leave_thread = threading.Thread(target=self.temporizador_saida, args=(spot_id, PARKING_DURATION))
+        leave_thread.start()
+
+    def temporizador_saida(self, spot_id, duration):
+         sleep(duration)
+         if Admin().sys_running:
+
+              parked_belief = self.get(Belief("status", "parked"))
+              if parked_belief and self.parked_at_spot == spot_id:
+                   self.print(f"Tempo esgotado. Saindo da vaga {spot_id}...")
+                   self.sair_vaga(spot_id)
+                   self.parked_at_spot = None
+                   self.rm(parked_belief)
+                   self.add(Belief("status", "searching"))
+                   self.print("Voltei a procurar.") 
+
+
+    @pl(gain, Belief("voce_perdeu", Any))
+    def eu_perdi(self, src_manager, spot_id):
+        bidding_belief = self.get(Belief("status", "bidding"))
+        if not bidding_belief:
+            return
+        self.rm(bidding_belief)
+        self.add(Belief("status", "searching"))
+
+ 
+    @pl(gain, Belief("leilao_falhou", Any))
+    def leilao_falhou_plano(self, src_manager, spot_id):
+        bidding_belief = self.get(Belief("status", "bidding"))
+        if not bidding_belief:
+            return
+        self.print(f"Manager informou falha no leilao para {spot_id}. Procurando de novo...") # String ajustada
+        self.rm(bidding_belief)
+        self.add(Belief("status", "searching"))
+
+def main(num_vehicles: int = NUM_VEHICLES, num_spots: int = NUM_SPOTS):
+    global end_flag
+    end_flag = 0
+
+    print(f"Iniciando simulacao com {num_vehicles} veiculos e {num_spots} vagas.") # String ajustada
+
+    park_ch = Channel("EstacionamentoChannel")
+    park_env = Estacionamento("Estacionamento")
+    manager = GerenteDeVaga("GerenteDeVaga")
+
+    vehicle_list = []
+    for i in range(num_vehicles):
+        max_budget = rnd.randint(10, 30)
+        veh = VeiculoAutonomo(f"Veh_{i+1}", max_budget)
+        vehicle_list.append(veh)
+
+    Admin().connect_to(manager, [park_ch, park_env])
+    Admin().connect_to(vehicle_list, [park_ch, park_env])
+
+    print("\n--- Iniciando Sistema MASPY --- (Pressione Ctrl+C para parar)\n")
+    try:
+        Admin().start_system()
+        while Admin().sys_running:
+            sleep(1)
+    except KeyboardInterrupt:
+        print("\n--- Interrupcao pelo usuario detectada ---") # String ajustada
+    finally:
+        print("--- Encerrando Sistema MASPY ---")
+        if Admin().sys_running:
+            Admin().stop_all_agents()
+        print("--- Sistema Encerrado ---")
+
+
 if __name__ == "__main__":
-    main(10)
+    main()
